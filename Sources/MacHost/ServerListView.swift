@@ -62,7 +62,7 @@ struct ServerListView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 20)
             }
-            ForEach(store.active) { ServerRow(server: $0, close: close) }
+            ForEach(store.active) { ServerRow(server: $0, store: store, close: close) }
 
             if !store.background.isEmpty {
                 Button {
@@ -83,7 +83,7 @@ struct ServerListView: View {
                 .buttonStyle(.plain)
 
                 if showsBackground {
-                    ForEach(store.background) { ServerRow(server: $0, close: close) }
+                    ForEach(store.background) { ServerRow(server: $0, store: store, close: close) }
                 }
             }
         }
@@ -92,46 +92,92 @@ struct ServerListView: View {
 
 private struct ServerRow: View {
     let server: Server
+    let store: ServerStore
     let close: () -> Void
     @State private var isHovered = false
+    @State private var isConfirming = false
+
+    private var stopState: ServerStore.StopState? { store.stopStates[server.id] }
 
     var body: some View {
-        Button(action: open) {
-            HStack(spacing: 10) {
-                Text(verbatim: "\(server.port)")
-                    .font(.body.monospacedDigit().weight(.medium))
-                    .frame(width: 50, alignment: .trailing)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(server.title).lineLimit(1).truncationMode(.middle)
-                    Text(detail)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+        HStack(spacing: 6) {
+            Button(action: open) {
+                HStack(spacing: 10) {
+                    Text(verbatim: "\(server.port)")
+                        .font(.body.monospacedDigit().weight(.medium))
+                        .frame(width: 50, alignment: .trailing)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(server.title).lineLimit(1).truncationMode(.middle)
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
-                Image(systemName: "arrow.up.right")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .opacity(isHovered ? 1 : 0)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(.primary.opacity(isHovered ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 6))
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .help(server.workingDirectory ?? server.executablePath ?? server.process)
+
+            if server.canStop { stopControl }
         }
-        .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
-        .help(server.workingDirectory ?? server.executablePath ?? server.process)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.primary.opacity(isHovered ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 6))
+        .onHover { hovering in
+            isHovered = hovering
+            if !hovering { isConfirming = false }
+        }
         .contextMenu {
             Button("Tarayıcıda Aç", action: open)
             Button("Adresi Kopyala") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(server.url?.absoluteString ?? "", forType: .string)
             }
+            if server.canStop, stopState == nil {
+                Divider()
+                Button("Durdur") { store.stop(server) }
+            }
+        }
+    }
+
+    @ViewBuilder private var stopControl: some View {
+        switch stopState {
+        case .stopping:
+            ProgressView().controlSize(.small)
+        case .stuck:
+            Button("Zorla durdur") { store.stop(server, force: true) }
+                .controlSize(.small)
+                .tint(.red)
+        case nil where isConfirming:
+            Button("Durdur") {
+                isConfirming = false
+                store.stop(server)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .tint(.red)
+        case nil:
+            Button { isConfirming = true } label: {
+                Image(systemName: "stop.circle")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(isHovered ? 1 : 0)
+            .help("Durdur")
+            .accessibilityLabel("\(server.title) sunucusunu durdur")
         }
     }
 
     private var detail: String {
+        switch stopState {
+        case .stopping: return "durduruluyor…"
+        case .stuck: return "kapanmadı"
+        case nil: break
+        }
         let scope = server.isReachableFromNetwork ? "ağa açık" : "yalnızca bu Mac"
         let source = server.container != nil ? "Docker" : server.process
         return source == server.title ? scope : "\(source) · \(scope)"

@@ -15,7 +15,7 @@ cp Resources/Info.plist "$app/Contents/Info.plist"
 xcrun actool Resources/AppIcon.icon --compile "$app/Contents/Resources" \
     --app-icon AppIcon --platform macosx --minimum-deployment-target 14.0 \
     --output-partial-info-plist build/icon.plist >/dev/null
-codesign --force --sign - "$app"
+codesign --force --options runtime --sign - "$app"
 echo "Hazır: $PWD/$app"
 
 if [[ "${1:-}" == "install" ]]; then

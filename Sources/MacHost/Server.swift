@@ -10,8 +10,17 @@ struct Server: Identifiable, Equatable, Sendable {
     var executablePath: String?
     var workingDirectory: String?
     var container: String?
+    /// Aynı soketi paylaşan diğer süreçler (ör. nginx worker'ları).
+    var workerPids: [Int32] = []
 
     var id: String { "\(pid):\(port)" }
+
+    var allPids: [Int32] { [pid] + workerPids }
+
+    /// Sistem servisleri, masaüstü uygulamaları ve Docker'ın kendisi buradan durdurulmaz.
+    var canStop: Bool {
+        container != nil || (!isBackground && !process.hasPrefix("com.docker"))
+    }
 
     /// Önce Docker konteyneri, sonra proje klasörü, yoksa süreç adı.
     var title: String {

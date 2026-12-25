@@ -7,60 +7,67 @@ enum ServerScanner {
     }
 
     private static func scanNow() -> [Server] {
-        let output = run("/usr/sbin/lsof", ["-nP", "+c0", "-iTCP", "-sTCP:LISTEN", "-Fpcn"])
-        var servers = parseLsof(output)
+        var servers = listeners()
 
         for index in servers.indices {
             servers[index].executablePath = executablePath(of: servers[index].pid)
             servers[index].workingDirectory = workingDirectory(of: servers[index].pid)
         }
 
-        let usesContainers = servers.contains {
-            let path = $0.executablePath ?? ""
-            return path.contains("Docker") || path.contains("OrbStack") || path.contains("lima")
-        }
-        if usesContainers {
-            let containers = dockerContainers()
-            for index in servers.indices {
-                let path = servers[index].executablePath ?? ""
-                if path.contains("Docker") || path.contains("OrbStack") || path.contains("lima") {
-                    servers[index].container = containers[servers[index].port]
-                }
+        let sockets = servers.map { $0.executablePath.flatMap { containerSocket(forExecutable: $0) } }
+        for socket in Set(sockets.compactMap { $0 }) {
+            let containers = parseDockerPorts(docker(["ps", "--format", "{{.Names}}\t{{.Ports}}"], socket: socket))
+            for index in servers.indices where sockets[index] == socket {
+                servers[index].container = containers[servers[index].port]
             }
         }
         return servers
     }
 
+    /// Yalnızca dinleyen süreçler; yol, klasör ve konteyner bilgisi olmadan.
+    static func listeners() -> [Server] {
+        parseLsof(run("/usr/sbin/lsof", ["-nP", "+c0", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]))
+    }
+
     // MARK: - Ayrıştırma
 
-    /// `lsof -Fpcn` çıktısını porta göre sıralı listeye çevirir. Aynı sürecin IPv4/IPv6
-    /// kayıtları ve aynı portu paylaşan worker süreçleri tek satırda birleşir.
+    /// `lsof -Fpcn` çıktısını porta göre sıralı listeye çevirir. Bir sürecin IPv4/IPv6 kayıtları
+    /// ve aynı adresi paylaşan worker süreçleri tek satırda birleşir. Aynı portu farklı
+    /// adreslerde dinleyen süreçler ayrı sunuculardır, birleşmez.
     static func parseLsof(_ output: String) -> [Server] {
         var pid: Int32 = 0
         var process = ""
-        var found: [String: Server] = [:]
+        var byProcess: [String: Server] = [:]
 
         for line in output.split(separator: "\n") {
             let value = String(line.dropFirst())
             switch line.first {
-            case "p": pid = Int32(value) ?? 0
+            case "p": pid = Int32(value) ?? 0 // 0 geçersizdir; aşağıda atlanır
             case "c": process = value
             case "n":
-                guard let colon = value.lastIndex(of: ":"),
+                guard pid > 0,
+                      let colon = value.lastIndex(of: ":"),
                       let port = Int(value[value.index(after: colon)...])
                 else { continue }
                 let address = String(value[..<colon])
-                let key = "\(process):\(port)"
-                if var server = found[key] {
-                    if !server.addresses.contains(address) { server.addresses.append(address) }
-                    found[key] = server
-                } else {
-                    found[key] = Server(port: port, pid: pid, process: process, addresses: [address])
-                }
+                var server = byProcess["\(pid):\(port)"]
+                    ?? Server(port: port, pid: pid, process: process, addresses: [])
+                if !server.addresses.contains(address) { server.addresses.append(address) }
+                byProcess[server.id] = server
             default: continue
             }
         }
-        return found.values.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }
+
+        var merged: [String: Server] = [:]
+        for server in byProcess.values.sorted(by: { $0.pid < $1.pid }) {
+            let key = "\(server.process):\(server.port):\(server.addresses.sorted())"
+            if merged[key] == nil {
+                merged[key] = server
+            } else {
+                merged[key]?.workerPids.append(server.pid)
+            }
+        }
+        return merged.values.sorted { ($0.port, $0.pid) < ($1.port, $1.pid) }
     }
 
     /// `docker ps` satırlarından ("ad<TAB>0.0.0.0:8000-8002->80-82/tcp, ...") port → konteyner adı.
@@ -83,15 +90,24 @@ enum ServerScanner {
 
     // MARK: - Sistem
 
-    private static func dockerContainers() -> [Int: String] {
+    /// Portu yayınlayan süreç yerel bir konteyner motoruna aitse onun soketi.
+    static func containerSocket(forExecutable path: String, home: String = NSHomeDirectory()) -> String? {
+        if path.contains("/Docker.app/Contents/") { return home + "/.docker/run/docker.sock" }
+        if path.contains("/OrbStack.app/Contents/") { return home + "/.orbstack/run/docker.sock" }
+        return nil
+    }
+
+    /// Her zaman verilen yerel sokete bağlanır. Aksi hâlde DOCKER_HOST veya seçili docker context'i
+    /// uzak bir makineyi gösteriyorsa oradaki konteynerler listelenir, hatta durdurulurdu.
+    static func docker(_ arguments: [String], socket: String, timeout: TimeInterval = 4) -> String {
         let candidates = [
             "/usr/local/bin/docker",
             "/opt/homebrew/bin/docker",
             "/Applications/Docker.app/Contents/Resources/bin/docker",
             NSHomeDirectory() + "/.orbstack/bin/docker",
         ]
-        guard let docker = candidates.first(where: FileManager.default.isExecutableFile) else { return [:] }
-        return parseDockerPorts(run(docker, ["ps", "--format", "{{.Names}}\t{{.Ports}}"]))
+        guard let docker = candidates.first(where: FileManager.default.isExecutableFile) else { return "" }
+        return run(docker, ["--host", "unix://" + socket] + arguments, timeout: timeout)
     }
 
     private static func executablePath(of pid: Int32) -> String? {
@@ -111,8 +127,8 @@ enum ServerScanner {
         return path.isEmpty ? nil : path
     }
 
-    /// Komutu çalıştırıp çıktısını döndürür; yanıt vermeyen komut (ör. takılan Docker) 4 sn sonra kesilir.
-    private static func run(_ path: String, _ arguments: [String]) -> String {
+    /// Komutu çalıştırıp çıktısını döndürür; yanıt vermeyen komut (ör. takılan Docker) süre dolunca kesilir.
+    private static func run(_ path: String, _ arguments: [String], timeout: TimeInterval = 4) -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
@@ -122,11 +138,11 @@ enum ServerScanner {
         process.standardInput = FileHandle.nullDevice
         do { try process.run() } catch { return "" }
 
-        let pid = process.processIdentifier
-        let timeout = DispatchWorkItem { kill(pid, SIGTERM) }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 4, execute: timeout)
+        // Ham PID'ye sinyal göndermek yerine: süreç bitmişse terminate() hiçbir şey yapmaz.
+        let expiry = DispatchWorkItem { process.terminate() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: expiry)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        timeout.cancel()
+        expiry.cancel()
         process.waitUntilExit()
         return String(decoding: data, as: UTF8.self)
     }
