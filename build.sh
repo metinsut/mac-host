@@ -6,17 +6,18 @@ cd "${0:A:h}"
 
 swift build -c release
 bin="$(swift build -c release --show-bin-path)"
-app="build/MacHost.app"
+app="$PWD/build/MacHost.app"
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin/MacHost" "$app/Contents/MacOS/MacHost"
 cp Resources/Info.plist "$app/Contents/Info.plist"
-xcrun actool Resources/AppIcon.icon --compile "$app/Contents/Resources" \
+# actool arka planda açık kalıp göreli yolları eski klasöre göre çözebilir; yollar tam olmalı.
+xcrun actool "$PWD/Resources/AppIcon.icon" --compile "$app/Contents/Resources" \
     --app-icon AppIcon --platform macosx --minimum-deployment-target 14.0 \
-    --output-partial-info-plist build/icon.plist >/dev/null
+    --output-partial-info-plist "$PWD/build/icon.plist" >/dev/null
 codesign --force --options runtime --sign - "$app"
-echo "Hazır: $PWD/$app"
+echo "Hazır: $app"
 
 if [[ "${1:-}" == "install" ]]; then
     target="/Applications/MacHost.app"
